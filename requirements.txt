@@ -1,5 +1,7 @@
-﻿anthropic >= 0.30.0
-
+﻿#需安装的python第三方库
+anthropic >= 0.30.0
+#调用Claude AI 模型
 python-dotenv>=1.0.0
-
+#用来读取.env文件中的配置，比如读取API Key
 pyyaml>=6.0
+#pyyaml 用来解析YAML格式的文件（YAML是Agent配置文件使用的格式）

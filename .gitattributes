@@ -1,2 +1,8 @@
-﻿* text=auto eol=lf
+﻿#告诉git 如何处理文件中的换行符
+* text=auto eol=lf
 *.sh text eol=lf
+# “@ | 多行文本输入
+#| 管道符号，把前面的多行文本传给后面的命令
+# out-File 输出到文件命令
+# FilePath .gitignore 文件名
+# 使用utf8编码保存
