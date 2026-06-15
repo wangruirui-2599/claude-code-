@@ -9,6 +9,7 @@ import requests
 from dotenv import load_dotenv
 from pathlib import Path
 from claude.agent_loader import AgentLoader
+from claude.tool_executor import ToolExecutor
 # 加载环境变量
 load_dotenv()
 
@@ -47,6 +48,7 @@ class ClaudeCode:
         self.system_prompt = self._load_agent_prompt()
         
         self.agent_loader=AgentLoader()
+        self.tool_executor = ToolExecutor()
         self.current_agent=None
         self.current_agent_prompt=self.system_prompt#使用现有的system_prompt
         print(f" 初始化完成！使用模型: {self.model}")
@@ -266,7 +268,7 @@ class ClaudeCode:
         """列出所有可用的Agent"""
         agents=self.agent_loader.list_agents()
         if not agents:
-            print("📋 未找到任何 Agent")
+            print(" 未找到任何 Agent")
             print("   请在 .claude/agents/ 目录下创建 .md 文件")
             return
         for agent in agents:
@@ -291,11 +293,11 @@ class ClaudeCode:
     
     def _process_message(self, message: str):
         """处理用户消息，调用 DeepSeek API"""
-        print(f" 正在思考... (max_tokens={self.max_tokens}, temp={self.temperature})")
+        print(f"正在思考... (max_tokens={self.max_tokens}, temp={self.temperature})")
         
         # 构建消息列表
         messages = [
-            {"role": "system", "content":self.current_agent_prompt}
+            {"role": "system", "content": self.current_agent_prompt}
         ]
         
         # 添加对话历史
@@ -311,8 +313,10 @@ class ClaudeCode:
         payload = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": self.max_tokens,      # ← 用户可配置
-            "temperature": self.temperature     # ← 用户可配置
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature,
+            "tools": self.tool_executor.get_tool_definitions(),
+            "tool_choice": "auto"
         }
         
         # 构建请求头
@@ -332,18 +336,85 @@ class ClaudeCode:
             
             # 检查 HTTP 状态码
             if response.status_code != 200:
-                print(f" API 返回错误: {response.status_code}")
+                print(f"API 返回错误: {response.status_code}")
                 print(f"   错误信息: {response.text}")
                 return
             
             # 解析响应
             result = response.json()
             
+            # ============================================================
+            # 方式1：尝试使用 Function Calling（如果 API 支持）
+            # ============================================================
+            assistant_message = result["choices"][0]["message"].get("content", "")
+            tool_calls = result["choices"][0]["message"].get("tool_calls", [])
+            
+            if tool_calls:
+                print(f"\n正在执行工具...")
+                
+                for tool_call in tool_calls:
+                    tool_name = tool_call["function"]["name"]
+                    arguments = json.loads(tool_call["function"]["arguments"])
+                    print(f"   调用工具: {tool_name}")
+                    print(f"   参数: {arguments}")
+                    
+                    tool_result = self.tool_executor.execute(tool_name, arguments)
+                    print(f"   结果: {tool_result[:200]}...")
+                    
+                    # 将工具结果添加到对话历史
+                    self.conversation_history.append({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [tool_call]
+                    })
+                    self.conversation_history.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "content": tool_result
+                    })
+                
+                # 继续对话
+                self._continue_after_tool()
+                return
+            
+            # ============================================================
+            # 方式2：解析 【WRITE_FILE】 命令（备用方案，手动解析）
+            # ============================================================
+            import re
+            
+            # 查找 【WRITE_FILE】...【END】 块
+            pattern = r'【WRITE_FILE】\s*路径:\s*(.+?)\s*内容:\s*(.+?)【END】'
+            matches = re.findall(pattern, assistant_message, re.DOTALL)
+            
+            for file_path, content in matches:
+                file_path = file_path.strip()
+                content = content.strip()
+                print(f"\n检测到写文件请求")
+                print(f"   路径: {file_path}")
+                print(f"   内容长度: {len(content)} 字符")
+                
+                # 执行写入
+                result_msg = self.tool_executor.execute("write_file", {
+                    "file_path": file_path,
+                    "content": content
+                })
+                print(f"   {result_msg}")
+                
+                # 从消息中移除命令标记
+                assistant_message = assistant_message.replace(
+                    f'【WRITE_FILE】路径: {file_path} 内容: {content}【END】',
+                    ''
+                )
+            
+            # 显示 AI 的回复（移除命令标记后的内容）
+            if assistant_message.strip():
+                print(f"\n{assistant_message.strip()}\n")
+            
             # 提取 Token 使用量
             usage = result.get("usage", {})
-            prompt_tokens = usage.get("prompt_tokens", 0)        # 输入 token
-            completion_tokens = usage.get("completion_tokens", 0)  # 输出 token
-            total_tokens = usage.get("total_tokens", 0)          # 总 token
+            prompt_tokens = usage.get("prompt_tokens", 0)
+            completion_tokens = usage.get("completion_tokens", 0)
+            total_tokens = usage.get("total_tokens", 0)
             
             # 更新累计统计
             self.total_input_tokens += prompt_tokens
@@ -351,13 +422,9 @@ class ClaudeCode:
             self.total_tokens += total_tokens
             self.conversation_count += 1
             
-            # 提取 AI 回复
-            assistant_message = result["choices"][0]["message"]["content"]
-            
-            # 显示回复和 Token 信息
-            print(f"\n {assistant_message}\n")
-            print(f" [本次消耗: 输入={prompt_tokens}, 输出={completion_tokens}, 总计={total_tokens} token]")
-            print(f" [累计消耗: {self.total_tokens:,} token, 共 {self.conversation_count} 次对话]")
+            # 显示 Token 信息
+            print(f"[本次消耗: 输入={prompt_tokens}, 输出={completion_tokens}, 总计={total_tokens} token]")
+            print(f"[累计消耗: {self.total_tokens:,} token, 共 {self.conversation_count} 次对话]")
             
             # 保存到对话历史
             self.conversation_history.append({
@@ -370,16 +437,69 @@ class ClaudeCode:
             })
             
         except requests.exceptions.Timeout:
-            print(" API 请求超时，请检查网络后重试")
+            print("API 请求超时，请检查网络后重试")
         except requests.exceptions.ConnectionError:
-            print(" 无法连接到 DeepSeek API,请检查网络")
+            print("无法连接到 DeepSeek API，请检查网络")
         except Exception as e:
-            print(f"   API 调用失败: {e}")
+            print(f"API 调用失败: {e}")
             print(f"   错误类型: {type(e).__name__}")
-            # 打印更多调试信息
             import traceback
             traceback.print_exc()
-
+    def _continue_after_tool(self):
+        """工具执行后继续对话"""
+        print(f"正在总结结果...")
+        
+        messages = [
+            {"role": "system", "content": self.current_agent_prompt}
+        ]
+        messages.extend(self.conversation_history)
+        
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "max_tokens": self.max_tokens,
+            "temperature": self.temperature
+        }
+        
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}"
+        }
+        
+        try:
+            response = requests.post(
+                self.api_url,
+                headers=headers,
+                json=payload,
+                timeout=60
+            )
+            
+            if response.status_code != 200:
+                print(f"API 返回错误: {response.status_code}")
+                return
+            
+            result = response.json()
+            assistant_message = result["choices"][0]["message"]["content"]
+            
+            print(f"\n{assistant_message}\n")
+            
+            # 保存到对话历史
+            self.conversation_history.append({
+                "role": "assistant",
+                "content": assistant_message
+            })
+            
+            # 更新 token 统计
+            usage = result.get("usage", {})
+            self.total_input_tokens += usage.get("prompt_tokens", 0)
+            self.total_output_tokens += usage.get("completion_tokens", 0)
+            self.total_tokens += usage.get("total_tokens", 0)
+            self.conversation_count += 1
+            
+            print(f"[本次消耗: 输入={usage.get('prompt_tokens', 0)}, 输出={usage.get('completion_tokens', 0)}, 总计={usage.get('total_tokens', 0)} token]")
+            
+        except Exception as e:
+            print(f"继续对话失败: {e}")
 
 # 程序入口
 if __name__ == "__main__":
